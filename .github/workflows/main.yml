@@ -1,0 +1,174 @@
+
+name: Build REDLINE 2.10.3 for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - '*.zip'
+      - '**/*.zip'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'src/**'
+      - 'electron/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'public/**'
+      - 'assets/**'
+      - 'index.html'
+      - 'vite.config.js'
+      - 'README.md'
+      - 'CHANGELOG-*.md'
+      - '.github/workflows/build-windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build REDLINE 2.10.3+
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Find and validate source project
+        id: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $workspace = $env:GITHUB_WORKSPACE
+          $minimumVersion = [version]'2.10.3'
+          $projectDir = $null
+
+          if (Test-Path (Join-Path $workspace 'package.json')) {
+            $pkg = Get-Content (Join-Path $workspace 'package.json') -Raw | ConvertFrom-Json
+            if ([version]$pkg.version -ge $minimumVersion) {
+              $projectDir = $workspace
+            }
+          }
+
+          if (-not $projectDir) {
+            $zips = @(Get-ChildItem $workspace -Filter '*.zip' -File -Recurse |
+              Where-Object { $_.FullName -notmatch '[\\/](\.git|node_modules|release|redline-artifacts)[\\/]' })
+
+            $candidates = @(
+              foreach ($file in $zips) {
+                $m = [regex]::Match($file.BaseName, '^REDLINE-Performance-(?<v>\d+\.\d+\.\d+)(?:-|$)')
+                if ($m.Success) {
+                  [pscustomobject]@{ File=$file; Version=[version]$m.Groups['v'].Value }
+                }
+              }
+            )
+
+            $valid = @($candidates | Where-Object { $_.Version -ge $minimumVersion })
+            if ($valid.Count -eq 0) {
+              throw 'REDLINE 2.10.3+ ZIP não encontrado.'
+            }
+
+            $newest = ($valid | Sort-Object Version -Descending | Select-Object -First 1).Version
+            $selected = @($valid | Where-Object { $_.Version -eq $newest })
+
+            if ($selected.Count -ne 1) {
+              throw "Existem vários ZIPs da versão $newest."
+            }
+
+            $extract = Join-Path $env:RUNNER_TEMP 'redline-source'
+            if (Test-Path $extract) {
+              Remove-Item $extract -Recurse -Force
+            }
+
+            New-Item -ItemType Directory -Path $extract -Force | Out-Null
+            Expand-Archive $selected[0].File.FullName -DestinationPath $extract -Force
+
+            $packages = @(Get-ChildItem $extract -Filter package.json -File -Recurse)
+            if ($packages.Count -ne 1) {
+              throw "Esperado um package.json; encontrados $($packages.Count)."
+            }
+
+            $projectDir = $packages[0].Directory.FullName
+          }
+
+          $package = Get-Content (Join-Path $projectDir 'package.json') -Raw | ConvertFrom-Json
+
+          if ([version]$package.version -lt $minimumVersion) {
+            throw 'Versão do projeto inferior a 2.10.3.'
+          }
+
+          $required = @(
+            'electron/main.cjs',
+            'electron/minecraft-discovery.cjs',
+            'electron/game-optimizations.cjs',
+            'electron/game-engine-analysis.cjs',
+            'electron/cache-maintenance.cjs',
+            'src/main.jsx',
+            'vite.config.js'
+          )
+
+          foreach ($file in $required) {
+            if (-not (Test-Path (Join-Path $projectDir $file))) {
+              throw "Arquivo obrigatório ausente: $file"
+            }
+          }
+
+          if (-not $package.scripts.'dist:win') {
+            throw 'Script dist:win ausente.'
+          }
+
+          "project_dir=$projectDir" >> $env:GITHUB_OUTPUT
+          "version=$($package.version)" >> $env:GITHUB_OUTPUT
+
+      - name: Install dependencies and build
+        shell: pwsh
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location $env:PROJECT_DIR
+
+          try {
+            npm install --no-audit --no-fund --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw 'Falha ao instalar dependências.'
+            }
+
+            npm run dist:win
+            if ($LASTEXITCODE -ne 0) {
+              throw 'Falha na compilação Windows.'
+            }
+
+            $release = Join-Path $env:PROJECT_DIR 'release'
+            $files = @(Get-ChildItem $release -Filter '*.exe' -File)
+
+            if ($files.Count -eq 0) {
+              throw 'Nenhum executável foi gerado.'
+            }
+
+            $output = Join-Path $env:GITHUB_WORKSPACE 'redline-artifacts'
+            New-Item -ItemType Directory -Path $output -Force | Out-Null
+
+            foreach ($file in $files) {
+              Copy-Item $file.FullName $output -Force
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: REDLINE-Performance-${{ steps.source.outputs.version }}-Windows
+          path: redline-artifacts/*.exe
+          if-no-files-found: error
+          retention-days: 14
